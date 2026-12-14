@@ -1,13 +1,7 @@
 cmake_minimum_required(VERSION 3.15)
 set(BOOK_REPO ../..)
 set(RMAKER_PATH ${BOOK_REPO}/ch7/common/esp-rainmaker)
-set(SKAINET_PATH ${BOOK_REPO}/ch10/components/esp-skainet/components)
 set(EXTRA_COMPONENT_DIRS
-    ${SKAINET_PATH}/esp_codec_dev
-    ${SKAINET_PATH}/esp-dsp
-    ${SKAINET_PATH}/esp-sr
-    ${SKAINET_PATH}/hardware_driver
-    ${SKAINET_PATH}/sr_ringbuf
     ${BOOK_REPO}/ch9/common/ch9_common
     ${RMAKER_PATH}/components/esp-insights/components
     ${RMAKER_PATH}/components

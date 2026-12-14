@@ -1,42 +1,32 @@
 #pragma once
-#include "esp_timer.h"
-#include "esp_log.h"
-#include "esp_err.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 
 namespace app
 {
     class AppMem
     {
     private:
-        constexpr static const char *TAG{"app-mem"};
-        esp_timer_handle_t m_periodic_timer;
+        static constexpr const char *TAG{"app_mem"};
 
-        static void periodic_timer_callback(void *arg)
+        static void monitorTask(void *arg)
         {
-            ESP_LOGI(TAG, "--- mem stats ---");
-            ESP_LOGI(TAG, "internal\t: %10u (free) / %10u (total)",
-                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                     heap_caps_get_total_size(MALLOC_CAP_INTERNAL));
-            ESP_LOGI(TAG, "spiram\t: %10u (free) / %10u (total)",
-                     heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-                     heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+            while (true)
+            {
+                ESP_LOGI(TAG, "Internal Free Heap: %u bytes | Min Free: %u bytes",
+                         heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                         heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+                vTaskDelay(pdMS_TO_TICKS(5000));
+            }
         }
 
     public:
-        void monitor(void)
+        void init()
         {
-            const esp_timer_create_args_t periodic_timer_args = {
-                periodic_timer_callback,
-                this
-            };
-            ESP_ERROR_CHECK(esp_timer_create(&periodic_timer_args, &m_periodic_timer));
-            ESP_ERROR_CHECK(esp_timer_start_periodic(m_periodic_timer, 5000000u));
-        }
-
-        void print(void)
-        {
-            periodic_timer_callback(nullptr);
+            xTaskCreate(monitorTask, "mem_task", 2048, nullptr, 1, nullptr);
         }
     };
 }

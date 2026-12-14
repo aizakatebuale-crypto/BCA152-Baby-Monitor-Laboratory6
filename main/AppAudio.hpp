@@ -1,191 +1,122 @@
 #pragma once
+
 #include <cstring>
-#include <mutex>
 #include <functional>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "sdkconfig.h"
+#include "driver/i2s_std.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "edge-impulse-sdk/classifier/ei_run_classifier.h"
-#include "dl_lib_coefgetter_if.h"
-#include "esp_afe_sr_models.h"
-#include "esp_board_init.h"
-#include "model_path.h"
+
+#define I2S_WS_IO       GPIO_NUM_25
+#define I2S_SCK_IO      GPIO_NUM_26
+#define I2S_SD_IO       GPIO_NUM_33
 
 namespace app
 {
+    using CryCallback = std::function<void(bool)>;
+
     class AppAudio
     {
     private:
-        static constexpr int CRYING_IDX{0};
-        static constexpr int NOISE_IDX{1};
+        static constexpr const char *TAG{"app_audio"};
+        static constexpr int SAMPLE_RATE{16000};
+        static constexpr int AUDIO_BUFFER_LEN{16000}; // 1 second @ 16 kHz
 
-        static constexpr int AUDIO_BUFFER_SIZE{16000};
-        float *m_audio_buffer;
-        float *m_features;
-        int m_audio_buffer_ptr{0};
-        std::mutex m_features_mutex;
+        CryCallback m_cry_callback;
+        int16_t *m_audio_buffer{nullptr};
+        size_t m_audio_buffer_pos{0};
+        i2s_chan_handle_t m_rx_handle{nullptr};
 
-        static constexpr int DETECT_TASK_BUFF_SIZE{4 * 1024};
-        inline static uint8_t *m_detect_task_buffer;
-        inline static StaticTask_t m_detect_task_data;
-
-        static constexpr int ACTION_TASK_BUFF_SIZE{4 * 1024};
-        inline static uint8_t *m_action_task_buffer;
-        inline static StaticTask_t m_action_task_data;
-
-        static constexpr int FEED_TASK_BUFF_SIZE{8 * 1024};
-        inline static uint8_t m_feed_task_buffer[FEED_TASK_BUFF_SIZE];
-        inline static StaticTask_t m_feed_task_data;
-
-        esp_afe_sr_iface_t *m_afe_handle{nullptr};
-        esp_afe_sr_data_t *m_afe_data{nullptr};
-
-        std::function<void(bool)> m_crying_fn;
-        bool m_crying;
-
-        static void feedTask(void *arg);
-        static void detectTask(void *arg);
-        static void actionTask(void *arg);
-        static afe_config_t defaultAfeConfig();
-
-    public:
-        void init(std::function<void(bool)> f)
+        void initI2S()
         {
-            m_crying_fn = f;
-            m_crying = false;
-            m_audio_buffer = new float[AUDIO_BUFFER_SIZE];
-            m_features = new float[AUDIO_BUFFER_SIZE];
+            i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+            ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, nullptr, &m_rx_handle));
 
-            m_detect_task_buffer = new uint8_t[DETECT_TASK_BUFF_SIZE];
-            m_action_task_buffer = new uint8_t[ACTION_TASK_BUFF_SIZE];
+            i2s_std_config_t std_cfg = {
+                .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
+                .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+                .gpio_cfg = {
+                    .mclk = I2S_GPIO_UNUSED,
+                    .bclk = I2S_SCK_IO,
+                    .ws = I2S_WS_IO,
+                    .dout = I2S_GPIO_UNUSED,
+                    .din = I2S_SD_IO,
+                    .invert_flags = {
+                        .mclk_inv = false,
+                        .bclk_inv = false,
+                        .ws_inv = false,
+                    },
+                },
+            };
+            std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
 
-            esp_board_init(AUDIO_HAL_16K_SAMPLES, 1, 16);
-            m_afe_handle = const_cast<esp_afe_sr_iface_t *>(&ESP_AFE_VC_HANDLE);
-            afe_config_t afe_config = defaultAfeConfig();
-            m_afe_data = m_afe_handle->create_from_config(&afe_config);
+            ESP_ERROR_CHECK(i2s_channel_init_std_mode(m_rx_handle, &std_cfg));
+            ESP_ERROR_CHECK(i2s_channel_enable(m_rx_handle));
         }
 
-        void start(void)
+        static void audioTask(void *arg)
         {
-            xTaskCreateStaticPinnedToCore(feedTask, "feed", FEED_TASK_BUFF_SIZE, this, 5, m_feed_task_buffer, &m_feed_task_data, 0);
-            xTaskCreateStaticPinnedToCore(detectTask, "detect", DETECT_TASK_BUFF_SIZE, this, 5, m_detect_task_buffer, &m_detect_task_data, 1);
-            xTaskCreateStaticPinnedToCore(actionTask, "action", ACTION_TASK_BUFF_SIZE, this, 5, m_action_task_buffer, &m_action_task_data, 1);
-        }
-    };
+            AppAudio *obj = static_cast<AppAudio *>(arg);
+            constexpr size_t CHUNK_SAMPLES = 512;
+            int32_t raw_i2s[CHUNK_SAMPLES];
+            size_t bytes_read = 0;
 
-    void AppAudio::feedTask(void *arg)
-    {
-        AppAudio *obj{static_cast<AppAudio *>(arg)};
-        int audio_chunksize = obj->m_afe_handle->get_feed_chunksize(obj->m_afe_data);
-        int feed_channel = esp_get_feed_channel();
-        int16_t *i2s_buff = new int16_t[audio_chunksize * feed_channel];
+            signal_t signal;
+            signal.total_length = AUDIO_BUFFER_LEN;
+            signal.get_data = [obj](size_t offset, size_t length, float *out_ptr) -> int {
+                return numpy::int16_to_float(obj->m_audio_buffer + offset, out_ptr, length);
+            };
 
-        while (true)
-        {
-            esp_get_feed_data(false, i2s_buff, audio_chunksize * sizeof(int16_t) * feed_channel);
-            obj->m_afe_handle->feed(obj->m_afe_data, i2s_buff);
-        }
-    }
+            ei_impulse_result_t result = {0};
 
-    void AppAudio::detectTask(void *arg)
-    {
-        AppAudio *obj{static_cast<AppAudio *>(arg)};
-        int afe_chunksize{obj->m_afe_handle->get_fetch_chunksize(obj->m_afe_data)};
-
-        while (true)
-        {
-            afe_fetch_result_t *res = obj->m_afe_handle->fetch(obj->m_afe_data);
-            if (res == nullptr || res->ret_value == ESP_FAIL)
+            while (true)
             {
-                continue;
-            }
-            for (int i = 0; i < afe_chunksize; ++i)
-            {
-                obj->m_audio_buffer_ptr %= AUDIO_BUFFER_SIZE;
-                obj->m_audio_buffer[obj->m_audio_buffer_ptr++] = res->data[i];
-            }
-            {
-                std::lock_guard<std::mutex> guard(obj->m_features_mutex);
-                for (int i = 0; i < AUDIO_BUFFER_SIZE; ++i)
+                if (i2s_channel_read(obj->m_rx_handle, raw_i2s, sizeof(raw_i2s), &bytes_read, portMAX_DELAY) == ESP_OK)
                 {
-                    obj->m_features[i] = obj->m_audio_buffer[(obj->m_audio_buffer_ptr + i) % AUDIO_BUFFER_SIZE];
-                }
-            }
-        }
-    }
-
-    void AppAudio::actionTask(void *arg)
-    {
-        AppAudio *obj{static_cast<AppAudio *>(arg)};
-        ei_impulse_result_t result = {nullptr};
-        auto get_data_fn = [&obj](size_t offset, size_t length, float *out_ptr) -> int
-        {
-            memcpy(out_ptr, obj->m_features + offset, length * sizeof(float));
-            return 0;
-        };
-
-        while (true)
-        {
-            signal_t features_signal{get_data_fn, AUDIO_BUFFER_SIZE};
-            int result_idx{NOISE_IDX};
-            {
-                std::lock_guard<std::mutex> guard(obj->m_features_mutex);
-                if (run_classifier(&features_signal, &result) == EI_IMPULSE_OK)
-                {
-                    for (uint16_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; ++i)
+                    size_t samples_read = bytes_read / sizeof(int32_t);
+                    for (size_t i = 0; i < samples_read; i++)
                     {
-                        if (result.classification[i].value > result.classification[result_idx].value)
+                        // Convert 24-bit left-aligned INMP441 sample to signed 16-bit PCM
+                        obj->m_audio_buffer[obj->m_audio_buffer_pos++] = static_cast<int16_t>(raw_i2s[i] >> 16);
+
+                        if (obj->m_audio_buffer_pos >= AUDIO_BUFFER_LEN)
                         {
-                            result_idx = i;
+                            obj->m_audio_buffer_pos = 0;
+                            EI_IMPULSE_ERROR res = run_classifier(&signal, &result, false);
+                            if (res == EI_IMPULSE_OK)
+                            {
+                                bool crying = false;
+                                for (size_t ix = 0; ix < EI_CLASSIFIER_LABEL_COUNT; ix++)
+                                {
+                                    if (strcmp(result.classification[ix].label, "crying") == 0 &&
+                                        result.classification[ix].value > 0.75f)
+                                    {
+                                        crying = true;
+                                    }
+                                }
+                                if (obj->m_cry_callback)
+                                {
+                                    obj->m_cry_callback(crying);
+                                }
+                            }
                         }
                     }
                 }
             }
-
-            switch (result_idx)
-            {
-            case CRYING_IDX:
-                if (!obj->m_crying)
-                {
-                    obj->m_crying_fn(true);
-                    obj->m_crying = true;
-                }
-                break;
-            case NOISE_IDX:
-                if (obj->m_crying)
-                {
-                    obj->m_crying_fn(false);
-                    obj->m_crying = false;
-                }
-                break;
-            default:
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(1000));
         }
-    }
 
-    afe_config_t AppAudio::defaultAfeConfig()
-    {
-        return {
-            .aec_init = false,
-            .se_init = true,
-            .vad_init = false,
-            .wakenet_init = false,
-            .voice_communication_init = true,
-            .voice_communication_agc_init = false,
-            .voice_communication_agc_gain = 15,
-            .vad_mode = VAD_MODE_3,
-            .wakenet_model_name = nullptr,
-            .wakenet_mode = DET_MODE_2CH_90,
-            .afe_mode = SR_MODE_LOW_COST,
-            .afe_perferred_core = 0,
-            .afe_perferred_priority = 5,
-            .afe_ringbuf_size = 50,
-            .memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM,
-            .agc_mode = AFE_MN_PEAK_AGC_MODE_2,
-            .pcm_config = {3, 2, 1, 16000},
-            .debug_init = false,
-        };
-    }
+    public:
+        void init(CryCallback cb)
+        {
+            m_cry_callback = cb;
+            m_audio_buffer = static_cast<int16_t *>(heap_caps_malloc(AUDIO_BUFFER_LEN * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            configASSERT(m_audio_buffer != nullptr);
+
+            initI2S();
+            xTaskCreatePinnedToCore(audioTask, "audio_task", 6144, this, 5, nullptr, 1);
+            ESP_LOGI(TAG, "INMP441 I2S audio & Edge Impulse classifier started");
+        }
+    };
 }
